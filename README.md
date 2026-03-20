@@ -86,10 +86,6 @@ Project-Diagnose/
 
 Total: 943 lines across 3 files.
 
-## Part of Forge Skills
-
-This skill is part of the [Forge Skills](../README.md) collection — 23 production-grade agent skills for modern development.
-
 ## License
 
 MIT
