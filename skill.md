@@ -34,14 +34,26 @@ SESSION_DIR=<path extracted from "resume <path>">
 cat "$SESSION_DIR/state.json"
 ```
 
-Read state.json. Find `"phase"` value. Jump to that phase's continuation point.
+Read state.json. Find `"phase"` value.
+
+If phase >= 3 (analysis was in progress or later), scan for already-completed chunk reports:
+```bash
+EXISTING_REPORTS=$(LC_ALL=C ls "$SESSION_DIR/reports/"*.md 2>/dev/null | wc -l | tr -d ' ')
+TOTAL_CHUNKS=$(python3 -c "import json; print(json.load(open('$SESSION_DIR/state.json'))['total_chunks'])")
+```
+
+Build a SKIP_SET of chunk IDs that already have report files on disk. When Phase 3 resumes, only launch agents for chunks whose CHUNK_ID is NOT in SKIP_SET.
+
 Print:
 ```
 Resuming: <SESSION_DIR>
 Last completed phase: <N>
-Files analyzed so far: <completed_chunks> / <total_chunks>
+Chunks already analyzed: <EXISTING_REPORTS> / <TOTAL_CHUNKS>
+Remaining chunks: <TOTAL_CHUNKS - EXISTING_REPORTS>
 Continuing...
 ```
+
+Jump to that phase's continuation point.
 
 ---
 
@@ -59,7 +71,6 @@ SESSION_DIR="/tmp/project-diagnose-$(date +%s)"
 mkdir -p "$SESSION_DIR/reports"
 mkdir -p "$SESSION_DIR/chunks"
 mkdir -p "$SESSION_DIR/fixes"
-mkdir -p "$SESSION_DIR/index"
 printf '{"phase":0,"project_root":"%s","total_files":0,"total_chunks":0,"completed_chunks":0,"aborted_chunks":0,"incremental":%s}\n' \
   "$PROJECT_ROOT" "$([ "$INCREMENTAL" = "YES" ] && echo true || echo false)" \
   > "$SESSION_DIR/state.json"
@@ -76,7 +87,7 @@ If interrupted at any point, resume with: /diagnose resume $SESSION_DIR
 ## Phase 1: Project Discovery
 
 ```bash
-LC_ALL=C jq '.phase = 1' "$SESSION_DIR/state.json" > /tmp/pd_s.json && mv /tmp/pd_s.json "$SESSION_DIR/state.json"
+python3 -c "import json,sys; d=json.load(open('$SESSION_DIR/state.json')); d['phase']=1; json.dump(d,open('$SESSION_DIR/state.json','w'))"
 ```
 
 Spawn ONE Discovery Agent (`subagent_type: "general-purpose"`) using the Discovery Agent prompt from `~/.claude/skills/project-diagnose/references/agent-prompts.md`. Fill in [PROJECT_ROOT] and [SESSION_DIR].
@@ -103,14 +114,14 @@ Print:
 ## Phase 2: File Enumeration & Chunk Planning
 
 ```bash
-LC_ALL=C jq '.phase = 2' "$SESSION_DIR/state.json" > /tmp/pd_s.json && mv /tmp/pd_s.json "$SESSION_DIR/state.json"
+python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d['phase']=2; json.dump(d,open('$SESSION_DIR/state.json','w'))"
 ```
 
 ### 2a — Incremental filter (if INCREMENTAL=YES)
 
 ```bash
 git -C "$PROJECT_ROOT" diff --name-only HEAD~$SINCE_COMMITS -- . 2>/dev/null | \
-  grep -E '\.(py|ts|tsx|js|jsx|rs|go|java|kt|rb|ex|exs|cpp|c|h|cs|swift|php|sh|yaml|yml|toml|json|sql)$' \
+  grep -E '\.(py|pyi|ts|tsx|js|jsx|mjs|cjs|vue|svelte|astro|rs|go|java|kt|scala|rb|ex|exs|php|cpp|c|h|hpp|cs|swift|zig|dart|lua|sh|bash|zsh|yaml|yml|toml|json|sql|graphql|gql|proto|tf|hcl)$' \
   > "$SESSION_DIR/incremental-files.txt"
 LC_ALL=C wc -l < "$SESSION_DIR/incremental-files.txt"
 ```
@@ -136,9 +147,7 @@ cat "$SESSION_DIR/enum-summary.txt"
 
 Parse TOTAL_FILES and TOTAL_CHUNKS. Update state:
 ```bash
-LC_ALL=C jq --argjson tf $TOTAL_FILES --argjson tc $TOTAL_CHUNKS \
-  '.phase = 2 | .total_files = $tf | .total_chunks = $tc' \
-  "$SESSION_DIR/state.json" > /tmp/pd_s.json && mv /tmp/pd_s.json "$SESSION_DIR/state.json"
+python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d.update(phase=2,total_files=$TOTAL_FILES,total_chunks=$TOTAL_CHUNKS); json.dump(d,open('$SESSION_DIR/state.json','w'))"
 ```
 
 If TOTAL_CHUNKS = 0: "No source files found at $PROJECT_ROOT. Verify the path." — stop.
@@ -158,7 +167,7 @@ Chunk manifest: $SESSION_DIR/chunk-manifest.txt
 ## Phase 3: Full-Coverage Parallel Analysis
 
 ```bash
-LC_ALL=C jq '.phase = 3' "$SESSION_DIR/state.json" > /tmp/pd_s.json && mv /tmp/pd_s.json "$SESSION_DIR/state.json"
+python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d['phase']=3; json.dump(d,open('$SESSION_DIR/state.json','w'))"
 ```
 
 Read the complete chunk manifest:
@@ -172,9 +181,22 @@ Read the File Chunk Analysis Agent prompt template from `agent-prompts.md`.
 
 For each chunk, prepare a filled prompt replacing all [PLACEHOLDERS] including [PROJECT_INTENT_BRIEF] (inject full brief text — agents read it from context, not disk, since it's small).
 
-### Wave-based launching (100 agents per wave)
+### Pre-launch confirmation (if > 50 chunks)
 
-Divide CHUNK_LIST into waves of 100 chunks each.
+If TOTAL_CHUNKS > 50, prompt before launching:
+```
+This project has <TOTAL_CHUNKS> chunks requiring <TOTAL_CHUNKS> parallel analysis agents.
+Estimated waves: <ceil(TOTAL_CHUNKS / WAVE_SIZE)> (at <WAVE_SIZE> agents per wave)
+
+Proceed? (yes / no / reduce to <subdirectory>)
+```
+Wait for user confirmation. If "no" → stop. If a subdirectory path → restart with that path.
+
+### Wave-based launching (25 agents per wave, auto-scaling)
+
+Initial WAVE_SIZE = 25. Divide CHUNK_LIST into waves of WAVE_SIZE chunks each.
+
+If resuming, filter out chunks in the SKIP_SET (already have report files on disk).
 
 For each wave:
 
@@ -192,19 +214,18 @@ For each wave:
      [ -f "$SESSION_DIR/reports/$chunk_id.md" ] || echo "MISSING: $chunk_id"
    done
    ```
-5. **Re-queue missing chunks — no file left behind** (Action 4):
+5. **Re-queue missing chunks — no file left behind**:
    - For each MISSING chunk_id: re-spawn that exact agent. Retry up to 3 times.
    - After each retry: immediately check if the report file now exists.
    - Only after 3 consecutive failures mark as `AGENT_ERROR` — this must never be the first response.
    - AGENT_ERROR is the absolute last resort. Every chunk must be attempted at least 3 times before giving up.
-   - Update abort counter only after 3 failed attempts: `LC_ALL=C jq '.aborted_chunks += 1' "$SESSION_DIR/state.json" > /tmp/pd_s.json && mv /tmp/pd_s.json "$SESSION_DIR/state.json"`
+   - Update abort counter only after 3 failed attempts: `python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d['aborted_chunks']=d.get('aborted_chunks',0)+1; json.dump(d,open('$SESSION_DIR/state.json','w'))"`
 
-6. **Auto-calibrate batch size** (Action 10):
+6. **Auto-calibrate wave size**:
    After wave 1: compute abort_rate = aborted_chunks / chunks_launched_so_far
-   If abort_rate > 0.05 (5%): reduce wave size to 50 for all subsequent waves. Print:
-   ```
-   ⚠ Abort rate >5% detected. Reducing wave size from 100 to 50 for stability.
-   ```
+   - If abort_rate > 0.10 (10%): reduce WAVE_SIZE to 10. Print: `⚠ High abort rate. Reducing wave size to 10.`
+   - If abort_rate > 0.05 (5%): reduce WAVE_SIZE to 15. Print: `⚠ Abort rate >5%. Reducing wave size to 15.`
+   - If abort_rate == 0 after wave 2: increase WAVE_SIZE to 50. Print: `All agents healthy. Increasing wave size to 50.`
 
 After ALL waves complete:
 
@@ -226,8 +247,7 @@ If AGENT_ERRORS > 0: list the affected files so the user knows which areas were 
 
 Update state:
 ```bash
-LC_ALL=C jq '.phase = 3 | .completed_chunks = $rc' --argjson rc $REPORTS_WRITTEN \
-  "$SESSION_DIR/state.json" > /tmp/pd_s.json && mv /tmp/pd_s.json "$SESSION_DIR/state.json"
+python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d.update(phase=3,completed_chunks=$REPORTS_WRITTEN); json.dump(d,open('$SESSION_DIR/state.json','w'))"
 ```
 
 ---
@@ -235,7 +255,7 @@ LC_ALL=C jq '.phase = 3 | .completed_chunks = $rc' --argjson rc $REPORTS_WRITTEN
 ## Phase 4: Streaming Batch Synthesis
 
 ```bash
-LC_ALL=C jq '.phase = 4' "$SESSION_DIR/state.json" > /tmp/pd_s.json && mv /tmp/pd_s.json "$SESSION_DIR/state.json"
+python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d['phase']=4; json.dump(d,open('$SESSION_DIR/state.json','w'))"
 ```
 
 ### 4a — Stream-read reports in batches of 20
@@ -293,9 +313,10 @@ REOF
 
 Print the full ProjectDiagnosisReport.
 
-### 4c — Hive Memory Persistence (Action 8)
+### 4c — Hive Memory Persistence (optional — requires Hive)
 
-After the report is written, save key findings to Hive for regression detection on future runs:
+If Hive is installed (`~/.hive/scripts/save.sh` exists), save key findings for regression detection on future runs.
+If Hive is not installed, skip this step silently — it does not affect the diagnosis.
 
 ```bash
 # Save project intent
@@ -318,7 +339,7 @@ Print: `Findings saved to Hive memory. Future /diagnose runs will detect regress
 
 Update state:
 ```bash
-LC_ALL=C jq '.phase = 4' "$SESSION_DIR/state.json" > /tmp/pd_s.json && mv /tmp/pd_s.json "$SESSION_DIR/state.json"
+python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d['phase']=4; json.dump(d,open('$SESSION_DIR/state.json','w'))"
 ```
 
 ---
@@ -326,7 +347,7 @@ LC_ALL=C jq '.phase = 4' "$SESSION_DIR/state.json" > /tmp/pd_s.json && mv /tmp/p
 ## Phase 5: Fix Queue — User Approval
 
 ```bash
-LC_ALL=C jq '.phase = 5' "$SESSION_DIR/state.json" > /tmp/pd_s.json && mv /tmp/pd_s.json "$SESSION_DIR/state.json"
+python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d['phase']=5; json.dump(d,open('$SESSION_DIR/state.json','w'))"
 ```
 
 Present the Fix Queue:
@@ -371,7 +392,7 @@ echo '[1,3,5,...]' > "$SESSION_DIR/approved-fixes.json"
 ## Phase 6: Parallel Fix Implementation
 
 ```bash
-LC_ALL=C jq '.phase = 6' "$SESSION_DIR/state.json" > /tmp/pd_s.json && mv /tmp/pd_s.json "$SESSION_DIR/state.json"
+python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d['phase']=6; json.dump(d,open('$SESSION_DIR/state.json','w'))"
 ```
 
 If no approved fixes: "No fixes selected." — stop.

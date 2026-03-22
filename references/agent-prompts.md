@@ -29,7 +29,14 @@ Instructions:
 
 2. Read each file fully. Do not truncate. If a doc file is very long, read it in sections.
 
-3. Synthesize a ProjectIntentBrief — the definitive statement of what this project exists to do.
+3. If fewer than 2 documentation files were found (no README, no docs/), fall back to source scanning:
+   a) Use Glob to find entry-point files: **/{main,app,server,index,cmd}*.{py,ts,js,rs,go}
+   b) Read the first 100 lines of up to 5 entry-point files found
+   c) Use Grep to find route/endpoint definitions, CLI argument parsers, or service names
+   d) Check for CI config files (.github/workflows/*.yml, Jenkinsfile, .gitlab-ci.yml)
+   This gives enough signal to write a reasonable intent brief even for undocumented projects.
+
+4. Synthesize a ProjectIntentBrief — the definitive statement of what this project exists to do.
    This will be injected into every analysis agent. It must be complete and unambiguous.
 
 Write the ProjectIntentBrief to disk:
@@ -69,24 +76,27 @@ Incremental file list:   [INCREMENTAL_FILE_LIST]
 
 --- STEP 1: ENUMERATE FILES ---
 
-If [INCREMENTAL_FILE_LIST] is "none", run:
-Bash: LC_ALL=C find "[PROJECT_ROOT]" -type f \
-  \( -name "*.py" -o -name "*.ts" -o -name "*.tsx" -o -name "*.js" -o -name "*.jsx" \
-     -o -name "*.rs" -o -name "*.go" -o -name "*.java" -o -name "*.kt" \
-     -o -name "*.rb" -o -name "*.ex" -o -name "*.exs" -o -name "*.cpp" -o -name "*.c" \
-     -o -name "*.h" -o -name "*.cs" -o -name "*.swift" -o -name "*.php" \
-     -o -name "*.sh" -o -name "*.yaml" -o -name "*.yml" -o -name "*.toml" \
-     -o -name "*.json" -o -name "*.sql" \) \
-  -not -path "*/node_modules/*" -not -path "*/.git/*" -not -path "*/vendor/*" \
-  -not -path "*/dist/*" -not -path "*/build/*" -not -path "*/target/*" \
-  -not -path "*/__pycache__/*" -not -path "*/.venv/*" -not -path "*/venv/*" \
-  -not -path "*/coverage/*" -not -path "*/.nyc_output/*" \
-  -not -name "*.min.js" -not -name "*.pb.go" -not -name "*_generated.*" -not -name "*.lock" \
-  | LC_ALL=C sort
+If [INCREMENTAL_FILE_LIST] is "none", use the Glob tool to find all source files.
+Run these Glob calls in parallel (one per extension group) at path "[PROJECT_ROOT]":
+
+  Glob: **/*.{py,pyi}
+  Glob: **/*.{ts,tsx,js,jsx,mjs,cjs,vue,svelte,astro}
+  Glob: **/*.{rs,go,java,kt,scala}
+  Glob: **/*.{rb,ex,exs,php}
+  Glob: **/*.{cpp,c,h,hpp,cs,swift,zig,dart,lua}
+  Glob: **/*.{sh,bash,zsh}
+  Glob: **/*.{yaml,yml,toml,json,sql,graphql,gql,proto,tf,hcl}
+
+Combine all results. Exclude any paths containing these segments:
+  node_modules, .git, vendor, dist, build, target, __pycache__,
+  .venv, venv, coverage, .nyc_output, .next, .nuxt
+
+Also exclude files matching: *.min.js, *.pb.go, *_generated.*, *.lock,
+and any file whose first line contains "Code generated" or "DO NOT EDIT".
 
 If [INCREMENTAL_FILE_LIST] is a file path, read the file paths from it instead.
 
-Write the file list to disk (absolute paths):
+Write the file list to disk (absolute paths, sorted):
 Bash: <write each file path, one per line> > "[SESSION_DIR]/file-list.txt"
 
 --- STEP 2: FOR EACH FILE — DETECT BOUNDARIES OR ESTIMATE TOKEN DENSITY ---
@@ -97,15 +107,16 @@ a) Get line count and byte count:
    Bash: LC_ALL=C wc -l "[FILE_PATH]" | awk '{print $1}'
    Bash: LC_ALL=C wc -c "[FILE_PATH]" | awk '{print $1}'
 
-b) Detect semantic boundaries using Grep:
-   Bash: LC_ALL=C grep -n "^[[:space:]]*\(def \|async def \|func \|function \|class \|pub fn \|async fn \|impl \|trait \|interface \|export function \|export class \|export default \|module\.exports\)" "[FILE_PATH]" 2>/dev/null | head -200
+b) Detect semantic boundaries using the Grep tool:
+   Use Grep with pattern: "^\\s*(def |async def |func |function |class |pub fn |async fn |impl |trait |interface |export function |export class |export default |module\\.exports)"
+   Set path to "[FILE_PATH]", output_mode to "content", -n to true, head_limit to 200.
 
 c) Determine chunking strategy:
-   - If grep found >= 2 boundaries: use SEMANTIC strategy
+   - If Grep found >= 2 boundaries: use SEMANTIC strategy
      → Each chunk = lines between consecutive boundaries (one complete function/class per chunk)
-     → No line limit per chunk — if a function is 2000 lines, that is one chunk. Read it fully.
-     → Token cost is not a concern. Completeness is the only goal.
-   - If grep found < 2 boundaries: use TOKEN strategy (flat files, generated code, DSLs)
+     → Max 1000 lines per semantic chunk. If a single function/class exceeds 1000 lines,
+       split it into 1000-line sub-chunks with 50-line overlap for context continuity.
+   - If Grep found < 2 boundaries: use TOKEN strategy (flat files, generated code, DSLs)
      → Split into 500-line chunks. Every single line is covered. No exceptions.
      → No file is ever left behind under any circumstance.
 
@@ -221,19 +232,7 @@ Bash: cat > "[SESSION_DIR]/reports/[CHUNK_ID].md" << 'CREPORT_EOF'
 (or "None")
 CREPORT_EOF
 
---- STEP 4: WRITE SYMBOL INDEX ENTRY (lazy per-agent indexing) ---
-
-If [IS_FIRST_CHUNK] is YES, extract this file's exported symbols and dependencies:
-Bash: cat > "[SESSION_DIR]/index/[CHUNK_ID].json" << 'SIDX_EOF'
-{
-  "file": "[FILE_PATH]",
-  "exports": ["<function/class names visible from grep>"],
-  "imports": ["<imported paths from import/require/use statements>"],
-  "lines": [END_LINE]
-}
-SIDX_EOF
-
---- STEP 5: RETURN ONE LINE ---
+--- STEP 4: RETURN ONE LINE ---
 
 Return ONLY:
 DONE: [CHUNK_ID] — ALIGNED|PARTIAL|DRIFTED|UNCLEAR — CRITICAL:<N> HIGH:<N> MEDIUM:<N> LOW:<N>

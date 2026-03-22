@@ -21,20 +21,14 @@ All agents MUST output their findings in this exact schema. Deviations will brea
 
 ---
 
-## FileEnumeration (output by File Enumerator Agent)
+## FileEnumeration (output by File Enumerator & Chunk Planner Agent)
 
 ```markdown
 ## File Enumeration
 
 **Total source files found:** <N>
-**Total batches:** <N>
-**Files per batch:** 8
-
-### Batches
-
-#### Batch 1
-- <relative/path/to/file>
-...
+**Total chunks:** <N>
+**Chunking breakdown:** semantic: <N>, token-estimated: <N>
 
 **Skipped paths (binary / generated / vendor):**
 - <path> — <reason>
@@ -42,21 +36,17 @@ All agents MUST output their findings in this exact schema. Deviations will brea
 
 ---
 
-## FileBatchReport (output by each File Batch Analysis Agent)
+## ChunkReport (output by each File Chunk Analysis Agent)
 
-One report per batch. The orchestrator collects all N batch reports.
+One report per chunk. Written to `$SESSION_DIR/reports/<CHUNK_ID>.md`.
 
 ```markdown
-## FileBatchReport: Batch <N>
+## ChunkReport: <FILE_PATH> lines <START_LINE>–<END_LINE>
 
-**Files in batch:** <N>
-**Project root:** <path>
-
----
-
-### File: <relative/path/to/file>
-
-**Purpose:** <1-2 sentences>
+**Chunk:** <CHUNK_ID>
+**Strategy:** semantic | token
+**Lines:** <START_LINE>–<END_LINE>
+**Chunk Purpose:** <1-2 sentences>
 **Intent Alignment:** ALIGNED | PARTIAL | DRIFTED | UNCLEAR
 **Working as Intended:** YES | PARTIAL | NO | UNKNOWN
 
@@ -65,17 +55,6 @@ One report per batch. The orchestrator collects all N batch reports.
 
 **Recommended Fix:**
 - <fix title> [PRIORITY] — <what to do>
-
----
-
-[repeat for each file in batch]
-
----
-
-### Batch Summary
-**Files analyzed:** <N>
-**ALIGNED:** <N> | **PARTIAL:** <N> | **DRIFTED:** <N> | **UNCLEAR:** <N>
-**Total issues:** <N> (CRITICAL: <N>, HIGH: <N>, MEDIUM: <N>, LOW: <N>)
 ```
 
 Severity / Priority levels: `CRITICAL | HIGH | MEDIUM | LOW`
@@ -90,7 +69,8 @@ Severity / Priority levels: `CRITICAL | HIGH | MEDIUM | LOW`
 **Project:** <name>
 **Diagnosed at:** <timestamp>
 **Total files analyzed:** <N>
-**Total batches run:** <N>
+**Total chunks analyzed:** <N>
+**Coverage:** <N>%
 **Total issues found:** <N>
 
 ---
@@ -150,8 +130,8 @@ Each entry is numbered for user selection in Phase 5.
 
 ---
 
-## Full File Coverage
-<paste all FileBatchReports here, separated by ---  >
+## Full Chunk Coverage
+<All ChunkReport summaries grouped by file, separated by --- >
 ```
 
 ---
