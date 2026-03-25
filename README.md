@@ -6,7 +6,7 @@ Full-codebase diagnostic that reads every line, checks it against the project's 
 
 ## What It Does
 
-Project-Diagnose spawns hundreds to thousands of parallel analysis agents across your entire codebase, reading every single line without sampling or skipping. Each agent checks its assigned code against a synthesized "project intent brief" — a precise statement of what the project exists to do — and flags anything that's broken, drifted, or misaligned. All findings are written to disk so context compaction can never cause data loss. After analysis, the orchestrator synthesizes everything into a scored report and presents a numbered fix queue where you approve exactly which fixes get applied, each implemented by its own parallel fix agent.
+Project-Diagnose spawns hundreds to thousands of parallel analysis agents across your entire codebase, reading every single line without sampling or skipping. Each agent checks its assigned code against a synthesized "project intent brief" — a precise statement of what the project exists to do — and flags anything that's broken, drifted, or misaligned. It also analyzes log files and runtime history found in the project — extracting error patterns, stack traces, healthy signals, and performance warnings — then cross-references log evidence with code issues to confirm bugs and prioritize fixes. All findings are written to disk so context compaction can never cause data loss. After analysis, the orchestrator synthesizes everything into a scored report and presents a numbered fix queue where you approve exactly which fixes get applied, each implemented by its own parallel fix agent.
 
 ## When to Use This
 
@@ -20,12 +20,14 @@ Project-Diagnose spawns hundreds to thousands of parallel analysis agents across
 ## Key Features
 
 - Every line is read — no sampling, no dilution, no skipped files
-- Hundreds to thousands of parallel agents launched in waves of 100
+- Hundreds to thousands of parallel agents launched in auto-calibrating waves
 - All findings written to disk — immune to context compaction; fully resumable
 - Missing chunk re-queuing — up to 3 retries before a chunk is marked as an agent error
-- Auto-calibrating wave size — reduces from 100 to 50 agents per wave if abort rate exceeds 5%
+- Auto-calibrating wave size — starts at 25, scales up to 50 if healthy, reduces to 10 if abort rate exceeds 10%
 - Intent-alignment scoring — each chunk rated ALIGNED / PARTIAL / DRIFTED / UNCLEAR against the project's stated purpose
-- Health score formula — 100 minus weighted issue counts (CRITICAL×15, HIGH×5, MEDIUM×2, LOW×0.5)
+- Log and runtime history analysis — reads log files, extracts error patterns, maps stack traces to source, identifies what was working vs failing
+- Log-confirmed issues — code bugs with matching log evidence get tagged [LOG-CONFIRMED] and prioritized higher in the fix queue
+- Health score formula — 100 minus weighted issue counts (CRITICAL×15, HIGH×5, MEDIUM×2, LOW×0.5); LOG-CONFIRMED issues get double weight
 - Hive memory persistence — drifted files and health scores saved for regression detection on future runs
 
 ## Quick Start
@@ -78,13 +80,13 @@ cp -r ~/Claude\ Code\ Skills/Project-Diagnose .gemini/skills/
 
 ```
 Project-Diagnose/
-├── SKILL.md           (439 lines — orchestrator instructions: flag parsing, 7-phase pipeline, error handling)
+├── SKILL.md           (559 lines — orchestrator instructions: flag parsing, 7-phase pipeline + log analysis, error handling)
 └── references/
-    ├── agent-prompts.md   (321 lines — prompt templates for Discovery, Enumerator, Chunk Analysis, and Fix agents)
-    └── report-schema.md   (183 lines — output schemas for all agent types and the final ProjectDiagnosisReport)
+    ├── agent-prompts.md   (462 lines — prompt templates for Discovery, Enumerator, Chunk Analysis, Log Analysis, and Fix agents)
+    └── report-schema.md   (223 lines — output schemas for all agent types and the final ProjectDiagnosisReport)
 ```
 
-Total: 943 lines across 3 files.
+Total: 1244 lines across 3 files.
 
 ## License
 

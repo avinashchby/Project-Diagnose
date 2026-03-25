@@ -17,6 +17,7 @@ All agents MUST output their findings in this exact schema. Deviations will brea
 **Intended Users / Audience:** <who this is for>
 **Known Constraints / Goals:** <performance targets, compliance, scale goals if mentioned>
 **Red Flags in Docs:** <contradictions, outdated docs, missing sections, or "None">
+**Runtime Observability:** Log locations, logging framework, error tracking service, log level config, recent error patterns (or "No logs found")
 ```
 
 ---
@@ -55,9 +56,47 @@ One report per chunk. Written to `$SESSION_DIR/reports/<CHUNK_ID>.md`.
 
 **Recommended Fix:**
 - <fix title> [PRIORITY] — <what to do>
+
+**Runtime Evidence:** <summary of log entries referencing this file, or "None">
 ```
 
 Severity / Priority levels: `CRITICAL | HIGH | MEDIUM | LOW`
+
+---
+
+## LogChunkReport (output by each Log Analysis Agent)
+
+One report per log file. Written to `$SESSION_DIR/reports/log-<LOG_ID>.md`.
+
+```markdown
+## LogChunkReport: <LOG_FILE_PATH>
+
+**Log ID:** <LOG_ID>
+**Format:** <detected format>
+**Lines Analyzed:** <N>
+**Time Range:** <earliest timestamp> to <latest timestamp> (or "No timestamps")
+
+**Errors:** (<N> total)
+- <error pattern> — <count> occurrences — first at <timestamp/line>
+
+**Stack Traces:** (<N> found)
+- <exception type> at <project source file>:<line> — <brief message>
+
+**Recurring Patterns:**
+- <pattern template> — <count>x
+
+**Timing Anomalies:**
+- <gap duration> gap at <timestamp> — possible crash/restart
+
+**Warnings:** <count>
+- <warning summary>
+
+**Healthy Signals:**
+- <what was working>
+
+**Performance Signals:**
+- <signal type>: <detail>
+```
 
 ---
 
@@ -85,6 +124,28 @@ Severity / Priority levels: `CRITICAL | HIGH | MEDIUM | LOW`
 
 **Health Score:** <0-100> — <CRITICAL / POOR / FAIR / GOOD / EXCELLENT>
 Health formula: start at 100, deduct CRITICAL×15 + HIGH×5 + MEDIUM×2 + LOW×0.5, floor at 0.
+LOG-CONFIRMED issues get double severity weight in the health score formula.
+
+---
+
+## Runtime & Log Analysis
+
+**Log files analyzed:** <N>
+**Time span covered:** <earliest> to <latest>
+
+| Log File | Time Range | Errors | Warnings | Healthy Signals |
+|----------|-----------|--------|----------|-----------------|
+
+### What Was Working
+<rollup of healthy signals across all logs>
+
+### What Was Failing
+<rollup of errors, merged with code issues where stack traces match source files>
+
+### Runtime Timeline
+<chronological key events across all logs>
+
+**Log-confirmed issues:** <N> code issues have matching log evidence (tagged [LOG-CONFIRMED] in Fix Queue)
 
 ---
 
@@ -120,10 +181,12 @@ Health formula: start at 100, deduct CRITICAL×15 + HIGH×5 + MEDIUM×2 + LOW×0
 
 Each entry is numbered for user selection in Phase 5.
 
-| # | Priority | File | Fix Title | Auto-fixable? |
-|---|----------|------|-----------|---------------|
-| 1 | CRITICAL | ...  | ...       | YES/NO        |
+| # | Priority | File | Fix Title | Auto-fixable? | Log Evidence |
+|---|----------|------|-----------|---------------|--------------|
+| 1 | CRITICAL | ...  | ...       | YES/NO        | [LOG-CONFIRMED] or — |
 ...
+
+Entries with matching log evidence are tagged `[LOG-CONFIRMED]` in the Log Evidence column.
 
 **Auto-fixable=YES:** bounded code change (remove dead code, fix import, remove hardcoded secret, add missing test).
 **Auto-fixable=NO:** architectural change, dependency upgrade, or fix requiring design decision.

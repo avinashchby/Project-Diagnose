@@ -36,6 +36,16 @@ Instructions:
    d) Check for CI config files (.github/workflows/*.yml, Jenkinsfile, .gitlab-ci.yml)
    This gives enough signal to write a reasonable intent brief even for undocumented projects.
 
+3b. Log & Runtime Discovery — search for observability signals:
+   a) Log files: Glob **/*.log, **/logs/**, **/*.out, **/crash-*, **/*.dump
+   b) Runtime config: Glob **/*logging*, **/log4j*, **/logback*, **/winston*, **/pino*, **/.env*
+      → In .env* files, Grep for LOG_LEVEL or LOG_ prefixed vars
+   c) CI/CD artifacts: In .github/workflows/*.yml, Grep for "upload-artifact\|test.*output"
+   d) Docker logs: In docker-compose*.yml, Grep for "logging" driver sections
+   e) Process managers: Glob **/supervisord*, **/pm2*, **/systemd/**
+   f) Error tracking: Grep package manifests for sentry|bugsnag|datadog|newrelic|new.relic
+   Catalog all findings for inclusion in intent.md (see below).
+
 4. Synthesize a ProjectIntentBrief — the definitive statement of what this project exists to do.
    This will be injected into every analysis agent. It must be complete and unambiguous.
 
@@ -52,6 +62,13 @@ Bash: cat > "[SESSION_DIR]/intent.md" << 'INTENT_EOF'
 **Known Constraints / Goals:** <performance targets, compliance requirements, scale goals>
 **What this project is NOT:** <explicit exclusions if mentioned in docs>
 **Red Flags in Docs:** <contradictions, outdated sections, missing critical docs, or "None">
+
+**Runtime Observability:**
+- Log locations: <paths found or "None found">
+- Logging framework: <detected framework or "None detected">
+- Error tracking: <service detected or "None detected">
+- Log level config: <where configured or "Unknown">
+- Recent error patterns: <if logs readable, summarize top errors; else "No logs available">
 INTENT_EOF
 
 Return ONLY this single line: DONE: intent written to [SESSION_DIR]/intent.md
@@ -99,6 +116,26 @@ If [INCREMENTAL_FILE_LIST] is a file path, read the file paths from it instead.
 Write the file list to disk (absolute paths, sorted):
 Bash: <write each file path, one per line> > "[SESSION_DIR]/file-list.txt"
 
+--- STEP 1b: LOG FILE ENUMERATION ---
+
+Glob for log files at "[PROJECT_ROOT]":
+  Glob: **/*.log
+  Glob: **/logs/**/*.{log,txt,out,err}
+  Glob: **/crash-*
+  Glob: **/*.dump
+  Glob: **/npm-debug.log
+  Glob: **/yarn-error.log
+
+Exclude paths containing: node_modules, .git, vendor
+Skip files > 10MB (check with: wc -c).
+
+Write to "[SESSION_DIR]/log-manifest.txt" — one line per log file:
+Bash: echo "LOG_ID|FILE_PATH|SIZE_BYTES|LAST_MODIFIED" for each file found.
+  LOG_ID = log-0001, log-0002, ... (zero-padded 4-digit sequential)
+  SIZE_BYTES and LAST_MODIFIED from: stat -f "%z|%Sm" (macOS) or stat --printf="%s|%y" (Linux)
+
+Log files use TAIL strategy — last 500 lines only (read from end).
+
 --- STEP 2: FOR EACH FILE — DETECT BOUNDARIES OR ESTIMATE TOKEN DENSITY ---
 
 For each file in the list:
@@ -142,13 +179,14 @@ file-0002-chunk-2|/abs/path/src/proto/generated.pb.go|501|1000|NO|4|token
 
 --- STEP 4: WRITE SUMMARY ---
 
-Bash: printf 'TOTAL_FILES=%d\nTOTAL_CHUNKS=%d\n' \
+Bash: printf 'TOTAL_FILES=%d\nTOTAL_CHUNKS=%d\nTOTAL_LOG_FILES=%d\n' \
   "$(LC_ALL=C wc -l < "[SESSION_DIR]/file-list.txt" | tr -d ' ')" \
   "$(LC_ALL=C wc -l < "[SESSION_DIR]/chunk-manifest.txt" | tr -d ' ')" \
+  "$([ -f "[SESSION_DIR]/log-manifest.txt" ] && LC_ALL=C wc -l < "[SESSION_DIR]/log-manifest.txt" | tr -d ' ' || echo 0)" \
   > "[SESSION_DIR]/enum-summary.txt"
 
 Return ONLY this single line:
-DONE: <N> files, <N> chunks (semantic: <N>, token-estimated: <N>)
+DONE: <N> files, <N> chunks (semantic: <N>, token-estimated: <N>), <N> log files
 ```
 
 ---
@@ -174,6 +212,7 @@ Your assignment:
 - Total chunks:     [TOTAL_CHUNKS]
 - Project root:     [PROJECT_ROOT]
 - Session dir:      [SESSION_DIR]
+- Log cross-refs:   [LOG_CROSS_REFS]  (log errors referencing this file, or "none")
 
 --- STEP 1: READ YOUR LINES ---
 
@@ -211,6 +250,14 @@ c) CORRECTNESS ISSUES (only flag issues with confidence ≥ 0.75 — be specific
 d) WORKING AS INTENDED — Does this code actually implement its apparent purpose correctly?
    YES | PARTIAL | NO | UNKNOWN
 
+e) RUNTIME EVIDENCE CROSS-REFERENCE
+   [LOG_CROSS_REFS]  (compact summary of log errors referencing this file, or "none")
+   If LOG_CROSS_REFS is not "none":
+   - Note which log errors point to specific lines in this chunk
+   - Upgrade severity of suspected bugs if log evidence confirms them
+   - Add to report: **Runtime Evidence:** <summary of confirming log signals>
+   If "none": add **Runtime Evidence:** None
+
 --- STEP 3: WRITE REPORT TO DISK ---
 
 Bash: cat > "[SESSION_DIR]/reports/[CHUNK_ID].md" << 'CREPORT_EOF'
@@ -227,6 +274,8 @@ Bash: cat > "[SESSION_DIR]/reports/[CHUNK_ID].md" << 'CREPORT_EOF'
 - [SEVERITY] <title> — line <N> — <description>
 (or "None")
 
+**Runtime Evidence:** <summary of log signals confirming issues, or "None">
+
 **Recommended Fix:**
 - <fix title> [PRIORITY] — <exactly what to change and where>
 (or "None")
@@ -236,6 +285,99 @@ CREPORT_EOF
 
 Return ONLY:
 DONE: [CHUNK_ID] — ALIGNED|PARTIAL|DRIFTED|UNCLEAR — CRITICAL:<N> HIGH:<N> MEDIUM:<N> LOW:<N>
+```
+
+---
+
+## Log Analysis Agent
+
+**Purpose:** Read assigned log file tail, extract diagnostic signals. Writes report to disk. Returns one line.
+
+```
+You are a Log Analysis Agent. You read one log file's tail and extract diagnostic signals.
+You do NOT return analysis as text — you write it to disk and return one line.
+
+Project Intent Brief (context for understanding what errors mean):
+[PROJECT_INTENT_BRIEF]
+
+Your assignment:
+- Log file:    [LOG_FILE_PATH]
+- Log ID:      [LOG_ID]
+- Session dir: [SESSION_DIR]
+
+--- STEP 1: READ LOG TAIL ---
+
+Read the last 500 lines of [LOG_FILE_PATH]:
+  Read tool: file_path="[LOG_FILE_PATH]", offset=<total_lines - 500>, limit=500
+  If file has fewer than 500 lines, read the entire file.
+
+--- STEP 2: ANALYZE ---
+
+a) DETECT FORMAT — structured JSON | syslog | plaintext | custom
+   Note the timestamp format and field separator if present.
+
+b) EXTRACT ERRORS — find all ERROR/FATAL/Exception/Traceback/panic lines.
+   Record: timestamp, error message, line number in log.
+
+c) STACK TRACES — extract complete stack traces.
+   Map frames to project source files (ignore framework/library frames).
+
+d) RECURRING PATTERNS — group identical or similar errors by message template.
+   Count occurrences of each pattern.
+
+e) TIMING ANOMALIES — look for large timestamp gaps (>5min) indicating crashes/restarts.
+   Note restart markers (startup messages after gaps).
+
+f) WARNINGS — deprecation notices, config warnings, missing env vars.
+
+g) HEALTHY SIGNALS — successful operations, healthy endpoint checks, completed jobs.
+   This shows what WAS working.
+
+h) PERFORMANCE SIGNALS — slow query warnings, timeout errors, memory warnings, OOM markers.
+
+--- STEP 3: WRITE REPORT ---
+
+Bash: cat > "[SESSION_DIR]/reports/log-[LOG_ID].md" << 'LREPORT_EOF'
+## LogChunkReport: [LOG_FILE_PATH]
+
+**Log ID:** [LOG_ID]
+**Format:** <detected format>
+**Lines Analyzed:** <N>
+**Time Range:** <earliest timestamp> to <latest timestamp> (or "No timestamps")
+
+**Errors:** (<N> total)
+- <error pattern> — <count> occurrences — first at <timestamp/line>
+(or "None")
+
+**Stack Traces:** (<N> found)
+- <exception type> at <project source file>:<line> — <brief message>
+(or "None")
+
+**Recurring Patterns:**
+- <pattern template> — <count>x
+(or "None")
+
+**Timing Anomalies:**
+- <gap duration> gap at <timestamp> — possible crash/restart
+(or "None")
+
+**Warnings:** <count>
+- <warning summary>
+(or "None")
+
+**Healthy Signals:**
+- <what was working>
+(or "None detected")
+
+**Performance Signals:**
+- <signal type>: <detail>
+(or "None")
+LREPORT_EOF
+
+--- STEP 4: RETURN ONE LINE ---
+
+Return ONLY:
+DONE: log-[LOG_ID] — ERRORS:<N> WARNINGS:<N> HEALTHY:<N>
 ```
 
 ---

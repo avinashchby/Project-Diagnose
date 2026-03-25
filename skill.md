@@ -38,8 +38,10 @@ Read state.json. Find `"phase"` value.
 
 If phase >= 3 (analysis was in progress or later), scan for already-completed chunk reports:
 ```bash
-EXISTING_REPORTS=$(LC_ALL=C ls "$SESSION_DIR/reports/"*.md 2>/dev/null | wc -l | tr -d ' ')
+EXISTING_REPORTS=$(LC_ALL=C ls "$SESSION_DIR/reports/chunk-"*.md 2>/dev/null | wc -l | tr -d ' ')
+EXISTING_LOG_REPORTS=$(LC_ALL=C ls "$SESSION_DIR/reports/log-"*.md 2>/dev/null | wc -l | tr -d ' ')
 TOTAL_CHUNKS=$(python3 -c "import json; print(json.load(open('$SESSION_DIR/state.json'))['total_chunks'])")
+TOTAL_LOG_FILES=$(python3 -c "import json; print(json.load(open('$SESSION_DIR/state.json')).get('total_log_files',0))")
 ```
 
 Build a SKIP_SET of chunk IDs that already have report files on disk. When Phase 3 resumes, only launch agents for chunks whose CHUNK_ID is NOT in SKIP_SET.
@@ -49,11 +51,16 @@ Print:
 Resuming: <SESSION_DIR>
 Last completed phase: <N>
 Chunks already analyzed: <EXISTING_REPORTS> / <TOTAL_CHUNKS>
+Log reports completed:   <EXISTING_LOG_REPORTS> / <TOTAL_LOG_FILES>
 Remaining chunks: <TOTAL_CHUNKS - EXISTING_REPORTS>
 Continuing...
 ```
 
-Jump to that phase's continuation point.
+If phase == 3.5 (log analysis was in progress): build a SKIP_SET of log IDs that already have `log-*.md` report files. Jump to Phase 3b — only launch agents for missing log IDs.
+
+If phase == 3.75 (log analysis complete, synthesis not started): jump to Phase 4.
+
+Otherwise: jump to that phase's continuation point.
 
 ---
 
@@ -109,6 +116,13 @@ Print:
 <paste PROJECT_INTENT_BRIEF>
 ```
 
+If intent.md contains a "## Runtime Observability" section:
+- Print the Runtime Observability section verbatim
+- Extract LOG_LOCATIONS list from paths listed under "Log locations" in that section
+- Store LOG_LOCATIONS for use in Phase 2 and Phase 3b
+
+If no Runtime Observability section: set LOG_LOCATIONS to empty list.
+
 ---
 
 ## Phase 2: File Enumeration & Chunk Planning
@@ -145,12 +159,20 @@ Read the summary:
 cat "$SESSION_DIR/enum-summary.txt"
 ```
 
-Parse TOTAL_FILES and TOTAL_CHUNKS. Update state:
+Parse TOTAL_FILES, TOTAL_CHUNKS, and TOTAL_LOG_FILES from enum-summary.txt. Update state:
 ```bash
-python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d.update(phase=2,total_files=$TOTAL_FILES,total_chunks=$TOTAL_CHUNKS); json.dump(d,open('$SESSION_DIR/state.json','w'))"
+python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d.update(phase=2,total_files=$TOTAL_FILES,total_chunks=$TOTAL_CHUNKS,total_log_files=$TOTAL_LOG_FILES); json.dump(d,open('$SESSION_DIR/state.json','w'))"
 ```
 
 If TOTAL_CHUNKS = 0: "No source files found at $PROJECT_ROOT. Verify the path." — stop.
+
+If TOTAL_LOG_FILES > 0:
+```bash
+cat "$SESSION_DIR/log-manifest.txt"
+```
+Store log manifest contents for Phase 3b. Set SKIP_LOGS=NO.
+
+If TOTAL_LOG_FILES = 0: set SKIP_LOGS=YES.
 
 Print:
 ```
@@ -158,9 +180,12 @@ Print:
 Total source files:   <TOTAL_FILES>
 Total chunks:         <TOTAL_CHUNKS>
   (semantic chunks where boundaries found, token-estimated chunks for dense/generated files)
+Log files found:      <TOTAL_LOG_FILES> (tail-500 analysis per file)
 Every line covered — no sampling, no skipping.
 Chunk manifest: $SESSION_DIR/chunk-manifest.txt
 ```
+
+If TOTAL_LOG_FILES = 0: also print `No log files found — runtime analysis will be skipped.`
 
 ---
 
@@ -252,6 +277,69 @@ python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d.update(
 
 ---
 
+## Phase 3b: Log Analysis
+
+If SKIP_LOGS=YES or TOTAL_LOG_FILES=0: skip this phase entirely — jump to Phase 4.
+
+```bash
+python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d['phase']=3.5; json.dump(d,open('$SESSION_DIR/state.json','w'))"
+```
+
+Read the log manifest:
+```bash
+cat "$SESSION_DIR/log-manifest.txt"
+```
+
+Parse all rows. Each row: `LOG_ID | FILE_PATH | SIZE_BYTES | LAST_MODIFIED`
+
+Read the Log Analysis Agent prompt template from `agent-prompts.md`.
+
+For each log file, prepare a filled prompt replacing [LOG_FILE_PATH], [LOG_ID], [SESSION_DIR], [PROJECT_INTENT_BRIEF].
+
+### Wave-based launching (50 agents per wave)
+
+Logs are lighter than code chunks — use waves of 50. Divide log files into waves.
+
+For each wave:
+
+1. **Launch** all agents in this wave simultaneously (parallel Agent tool calls)
+2. **Collect** one-line summaries as they return
+3. **Coverage check** after each wave:
+   ```bash
+   for log_id in <IDs launched in this wave>; do
+     [ -f "$SESSION_DIR/reports/log-$log_id.md" ] || echo "MISSING: log-$log_id"
+   done
+   ```
+4. **Re-queue missing** — same retry logic as Phase 3 (up to 3 retries per log, then AGENT_ERROR)
+5. **Track agent errors**
+
+After all waves:
+
+```bash
+LOG_REPORTS=$(LC_ALL=C ls "$SESSION_DIR/reports/log-"*.md 2>/dev/null | wc -l | tr -d ' ')
+```
+
+Count errors, warnings, and healthy signals from agent return summaries.
+
+Print:
+```
+## Phase 3b Complete — Log Analysis
+  Log files analyzed:       <LOG_REPORTS>
+  Errors found:             <N> (sum from agent returns)
+  Warnings found:           <N>
+  Healthy signals:          <N>
+  Files referenced in logs: <N> (cross-referenced with code analysis)
+```
+
+Build LOG_CROSS_REFS: read all log reports, extract "What Was Failing" entries that reference source files. Build a compact map: `{source_file: ["error summary 1", "error summary 2"]}`. This map is used in Phase 4 synthesis.
+
+Update state:
+```bash
+python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d['phase']=3.75; d['log_files_analyzed']=$LOG_REPORTS; json.dump(d,open('$SESSION_DIR/state.json','w'))"
+```
+
+---
+
 ## Phase 4: Streaming Batch Synthesis
 
 ```bash
@@ -260,11 +348,13 @@ python3 -c "import json; d=json.load(open('$SESSION_DIR/state.json')); d['phase'
 
 ### 4a — Stream-read reports in batches of 20
 
-Get the list of all report files (excluding AGENT_ERROR ones):
+Get the list of all report files (both chunk and log reports, excluding AGENT_ERROR ones):
 ```bash
 LC_ALL=C ls "$SESSION_DIR/reports/"*.md | \
   xargs grep -L "AGENT_ERROR" 2>/dev/null
 ```
+
+This includes both `chunk-*.md` and `log-*.md` reports — process them together.
 
 Process 20 reports at a time. For each batch of 20:
 
@@ -298,9 +388,17 @@ cat "$SESSION_DIR/chunks/chunk-summary-*.md"
 
 Merge into the final ProjectDiagnosisReport following `~/.claude/skills/project-diagnose/references/report-schema.md`.
 
+If log reports exist (LOG_REPORTS > 0):
+- Add "Runtime & Log Analysis" section to the report following the schema in report-schema.md
+- Cross-reference: if a code issue's file:line matches a log error's stack trace (from LOG_CROSS_REFS) → mark as **[LOG-CONFIRMED]**, bump severity weight
+- Add "What Was Working" rollup from log healthy signals
+- Add "Runtime Timeline" from log timestamps and error sequences
+
 Apply health score: 100 − (CRITICAL×15 + HIGH×5 + MEDIUM×2 + LOW×0.5), floor 0.
+LOG-CONFIRMED issues get **double weight** in the health score calculation.
 
 Build global Fix Queue: number all fixes 1..N, sort CRITICAL→HIGH→MEDIUM→LOW, mark Auto-fixable.
+LOG-CONFIRMED fixes get tagged `[LOG-CONFIRMED]` and sorted higher within their priority tier.
 
 Cross-file pattern detection: if the same issue type appears in 3+ files → merge into one Fix Queue entry marked "(N files affected)".
 
@@ -435,6 +533,8 @@ Health score:    <N>/100 — <rating>
 
 Drifted files:   <N>
 Issues found:    <N> (CRITICAL:<N> HIGH:<N> MEDIUM:<N> LOW:<N>)
+Log files analyzed: <N>
+Runtime errors:     <N> (cross-referenced: <N>)
 Fixes applied:   <N> / <attempted>
 
 Session:         $SESSION_DIR
